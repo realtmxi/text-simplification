@@ -44,7 +44,7 @@ from muss.mining.nn_search import (
 from muss.mining.filtering import SimplicityScorer
 
 # Define paths
-PROJECT_ROOT = Path(__file__).resolve().parents[1]  # muss directory
+PROJECT_ROOT = Path(__file__).resolve().parents[1]  # text-simplification directory
 LASER_DIR = PROJECT_ROOT / 'resources/tools/LASER'
 NLLB_DIR = LASER_DIR / 'nllb'
 CC100_PATH = Path('/data/models/muxin/CC100-sinhala/si.txt')
@@ -57,11 +57,21 @@ def prepare_laser3():
     print("Initializing LASER3...")
     start_time = time.time()
     
+    # 设置LASER环境变量
     os.environ['LASER'] = str(LASER_DIR)
-    for path in [LASER_DIR / 'source', LASER_DIR / 'source/lib']:
-        if str(path) not in sys.path:
-            sys.path.append(str(path))
     
+    # 添加LASER路径到Python路径
+    laser_source_path = LASER_DIR / 'source'
+    if str(laser_source_path) not in sys.path:
+        sys.path.insert(0, str(laser_source_path))
+        print(f"Added to sys.path: {laser_source_path}")
+    
+    # 检查embed.py是否存在
+    embed_file = laser_source_path / 'embed.py'
+    if not embed_file.exists():
+        raise FileNotFoundError(f"embed.py not found at {embed_file}")
+    
+    print(f"Loading embed module from: {embed_file}")
     from embed import SentenceEncoder
     
     vocab_path = NLLB_DIR / 'laser2.cvocab'
@@ -71,7 +81,7 @@ def prepare_laser3():
         str(NLLB_DIR / 'laser3-sin_Sinh.v1.pt'),
         max_sentences=None,
         max_tokens=12000,
-        cpu=False,
+        cpu=True,
         spm_model=str(NLLB_DIR / 'laser2.spm'),
         spm_vocab=str(vocab_path)
     )
@@ -81,21 +91,14 @@ def prepare_laser3():
     return encoder
 
 
-def process_madlad_data(output_dir, batch_size=50000, force_reprocess=False):
-    """Process all .parquet files under MADLAD_DIR into smaller chunks with caching"""
-
+def process_cc100_parquet_data(output_dir, batch_size=10000, force_reprocess=False):
+    """Process CC100-sinhala parquet files from Hugging Face into smaller chunks with caching"""
+    from datasets import load_dataset
+    
     output_dir.mkdir(exist_ok=True, parents=True)
     cache_info_file = output_dir / 'cache_info.txt'
-
-    # Gather all .parquet files under MADLAD_DIR (recursively)
-    parquet_files = sorted([Path(p) for p in glob.glob(str(MADLAD_DIR / '**' / '*.parquet'), recursive=True)])
-    if not parquet_files:
-        raise FileNotFoundError(f"No .parquet files found under {MADLAD_DIR}")
-
-    # Compute a hash of all file paths and mtimes for cache validation
-    hash_input = '|'.join(f"{str(f)}:{f.stat().st_mtime}" for f in parquet_files)
-    files_hash = hashlib.md5(hash_input.encode()).hexdigest()[:10]
-
+    
+    
     # Check if cached data exists and is valid
     if not force_reprocess and cache_info_file.exists():
         with open(cache_info_file, 'r') as f:
@@ -103,56 +106,47 @@ def process_madlad_data(output_dir, batch_size=50000, force_reprocess=False):
                 cache_info = f.read().strip()
                 cached_hash, n_chunks = cache_info.split(',')
                 n_chunks = int(n_chunks)
-                if cached_hash == files_hash:
+                if cached_hash == "cc100_parquet_v1":  # Version identifier
                     print(f"Using cached processed data with {n_chunks} chunks")
                     return n_chunks
             except Exception:
                 print("Cache info file corrupted, reprocessing...")
-
-    print("Processing MADLAD data from parquet files...")
+    
+    print("Processing CC100-sinhala data from Hugging Face parquet files...")
     start_time = time.time()
     total_chunks = 0
     current_batch = []
-
-    for parquet_file in tqdm(parquet_files, desc="Processing MADLAD files"):
-        try:
-            df = pd.read_parquet(parquet_file)
-            # Try to find a column with sentences
-            for col in ['text', 'sentence', 'sentences']:
-                if col in df.columns:
-                    sentences = df[col].astype(str).tolist()
-                    break
-            else:
-                # If no known column, use the first column
-                sentences = df.iloc[:, 0].astype(str).tolist()
-        except Exception as e:
-            print(f"Error reading {parquet_file}: {e}")
-            continue
-
-        for line in sentences:
-            line = line.strip()
-            if line:
-                current_batch.append(line)
-            if len(current_batch) >= batch_size:
-                chunk_path = output_dir / f'chunk_{total_chunks:06d}.txt'
-                with open(chunk_path, 'w', encoding='utf-8') as chunk_file:
-                    chunk_file.write('\n'.join(current_batch))
-                current_batch = []
-                total_chunks += 1
-
+    
+    # Load dataset from Hugging Face
+    print("Loading CC100-sinhala dataset from Hugging Face...")
+    dataset = load_dataset("realtmxi/CC100-sinhala", split="train")
+    
+    print(f"Processing {len(dataset)} sentences...")
+    for i, example in enumerate(tqdm(dataset, desc="Processing CC100 sentences")):
+        text = example['text'].strip()
+        if text:  # Only process non-empty text
+            current_batch.append(text)
+            
+        if len(current_batch) >= batch_size:
+            chunk_path = output_dir / f'chunk_{total_chunks:06d}.txt'
+            with open(chunk_path, 'w', encoding='utf-8') as chunk_file:
+                chunk_file.write('\n'.join(current_batch))
+            current_batch = []
+            total_chunks += 1
+    
     # Write remaining sentences
     if current_batch:
         chunk_path = output_dir / f'chunk_{total_chunks:06d}.txt'
         with open(chunk_path, 'w', encoding='utf-8') as chunk_file:
             chunk_file.write('\n'.join(current_batch))
         total_chunks += 1
-
+    
     # Save cache info
     with open(cache_info_file, 'w') as f:
-        f.write(f"{files_hash},{total_chunks}")
-
+        f.write(f"cc100_parquet_v1,{total_chunks}")
+    
     elapsed = time.time() - start_time
-    print(f"Processing MADLAD data completed after {elapsed:.2f}s.")
+    print(f"Processing CC100-sinhala data completed after {elapsed:.2f}s.")
     return total_chunks
 
 def process_cc100_data(output_dir, batch_size=50000, force_reprocess=False):
@@ -241,7 +235,15 @@ def compute_embeddings(sentences, encoder, desc="Computing embeddings"):
     checkpoint_file = checkpoint_dir / f'progress_{sentences_hash}.json'
     
     # Load checkpoint if exists
-    batch_size = 10000
+    # 使用最稳定的批处理大小
+    if total_sentences < 5000:
+        batch_size = 500       # 小数据集，非常保守
+    elif total_sentences < 50000:
+        batch_size = 1000      # 中等数据集，保守设置
+    else:
+        batch_size = 1500      # 大数据集，稳定优先
+    
+    print(f"Using server-optimized batch_size={batch_size} for {total_sentences} sentences")
     n_batches = math.ceil(total_sentences / batch_size)
     all_embeddings = [None] * n_batches  # Pre-allocate list
     completed_batches = set()
@@ -283,6 +285,10 @@ def compute_embeddings(sentences, encoder, desc="Computing embeddings"):
             print(f"\nProcessing batch {i+1}/{n_batches} ({len(batch)} sentences)")
             
             try:
+                # 针对32GB内存的优化内存管理
+                import gc
+                gc.collect()
+                
                 batch_embeddings = encoder.encode_sentences(batch)
                 all_embeddings[i] = batch_embeddings
                 
@@ -290,12 +296,18 @@ def compute_embeddings(sentences, encoder, desc="Computing embeddings"):
                 batch_file = checkpoint_dir / f'batch_{sentences_hash}_{i}.npy'
                 np.save(batch_file, batch_embeddings)
                 
-                # Update checkpoint
+                # Update checkpoint (减少I/O频率)
                 completed_batches.add(str(i))
-                with open(checkpoint_file, 'w') as f:
-                    json.dump({'completed_batches': list(completed_batches)}, f)
+                if (i + 1) % 3 == 0 or i == n_batches - 1:  # 每3个批次写入一次
+                    with open(checkpoint_file, 'w') as f:
+                        json.dump({'completed_batches': list(completed_batches)}, f)
                 
                 pbar.update(len(batch))
+                
+                # 及时释放内存
+                del batch_embeddings
+                gc.collect()
+                
             except Exception as e:
                 print(f"Error in batch {i}: {e}")
                 print(f"Continuing with next batch...")
@@ -336,21 +348,25 @@ def main():
     # Initialize LASER3
     encoder = prepare_laser3()
     
-    # # Process CC100 data with caching
+    # Process CC100 data from Hugging Face parquet files
+    n_chunks = process_cc100_parquet_data(processed_data_dir)
+    print(f"Working with {n_chunks} chunks of data")
+    
+    # # Process CC100 data from local file (alternative method)
     # n_chunks = process_cc100_data(processed_data_dir)
     # print(f"Working with {n_chunks} chunks of data")
     
-    # Process MADLAD data
-    n_chunks = process_madlad_data(processed_data_dir)
-    print(f"Working with {n_chunks} chunks of data")
+    # # Process MADLAD data (commented out - data not available)
+    # n_chunks = process_madlad_data(processed_data_dir)
+    # print(f"Working with {n_chunks} chunks of data")
     
     # Create base index
     with log_action('Creating base index'):
-        n_train_sentences = 10**7
+        n_train_sentences = 10**5  # 10万句训练数据
         train_sentences = []
         chunk_paths = list(processed_data_dir.glob('chunk_*.txt'))
         
-        print("\nCollecting training sentences...")
+        print(f"\nCollecting {n_train_sentences:,} training sentences...")
         with tqdm(total=n_train_sentences, desc="Loading sentences") as pbar:
             for chunk_path in chunk_paths:
                 for sentence in yield_lines(chunk_path):
@@ -360,6 +376,8 @@ def main():
                         break
                 if len(train_sentences) == n_train_sentences:
                     break
+        
+        print(f"Collected {len(train_sentences):,} sentences for base index")
         
         base_index_dir = dataset_dir / 'base_indexes'
         base_index_dir.mkdir(exist_ok=True, parents=True)
@@ -373,24 +391,40 @@ def main():
             base_index_dir
         )
     
-    # Compute embeddings for all chunks
+    # Compute embeddings for all chunks (sequential processing for stability)
     with log_action('Computing embeddings'):
         cache_dir = get_cache_dir(dataset_dir) / 'laser_si'
         indexes_dir = cache_dir / 'indexes' / f'base-index-{get_file_hash(base_index_path)}'
         indexes_dir.mkdir(exist_ok=True, parents=True)
         
-        # Process each chunk
-        for chunk_path in tqdm(chunk_paths, desc="Processing chunks"):
-            if get_index_path(chunk_path, indexes_dir).exists():
+        # Process each chunk sequentially for stability
+        chunks_to_process = []
+        for chunk_path in chunk_paths:
+            if not get_index_path(chunk_path, indexes_dir).exists():
+                chunks_to_process.append(chunk_path)
+        
+        print(f"Processing {len(chunks_to_process)} chunks sequentially...")
+        print(f"Using conservative batch_size=3000 for stable processing")
+        
+        # Sequential processing with progress bar
+        for i, chunk_path in enumerate(tqdm(chunks_to_process, desc="Processing chunks")):
+            try:
+                print(f"\nProcessing chunk {i+1}/{len(chunks_to_process)}: {chunk_path.name}")
+                start_time = time.time()
+                
+                compute_and_save_embeddings(
+                    chunk_path,
+                    base_index_path,
+                    lambda s: compute_embeddings(s, encoder),
+                    indexes_dir=indexes_dir
+                )
+                
+                elapsed = time.time() - start_time
+                print(f"Completed: {chunk_path.name} in {elapsed:.2f}s")
+                
+            except Exception as e:
+                print(f"Error processing {chunk_path.name}: {e}")
                 continue
-            
-            # Compute and save embeddings for the chunk
-            compute_and_save_embeddings(
-                chunk_path,
-                base_index_path,
-                lambda s: compute_embeddings(s, encoder),
-                indexes_dir=indexes_dir
-            )
     
     # Mine paraphrases
     with log_action('Mining paraphrases'):
